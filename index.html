@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FORGEUI: CSS Style Generator</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0c0a09; /* Deep Black */
+            color: #e5e7eb; /* Light Gray Text */
+            padding-bottom: 5rem; /* Space for the footer */
+        }
+        .container-shadow {
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+        }
+        /* Custom scrollbar for better visibility on dark theme */
+        .custom-scrollbar::-webkit-scrollbar {
+            width: 8px;
+            height: 8px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+            background-color: #8b5cf6; /* Purple */
+            border-radius: 4px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+            background: #1f2937; /* Dark Gray */
+        }
+        /* Style the iframe element itself for isolation */
+        #htmlPreviewIframe {
+            border: 1px solid #374151; 
+            border-radius: 0.75rem;
+            background-color: white; 
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col items-center p-4 md:p-8">
+
+    <!-- The app now uses the hardcoded Firebase Config -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, getDocs, serverTimestamp, query, limit, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        setLogLevel('Debug');
+
+        // --- GLOBAL VARIABLES (Hardcoded Firebase Config) ---
+        // This configuration is now PUBLIC in the source code.
+        const firebaseConfig = {
+            apiKey: "AIzaSyB_7muKeMdv39jvQArt14ETuxXrVYrDTc4",
+            authDomain: "forgeui-app.firebaseapp.com",
+            projectId: "forgeui-app",
+            storageBucket: "forgeui-app.firebasestorage.app",
+            messagingSenderId: "502650288306",
+            appId: "1:502650288306:web:876c1fbb6b2810ecf8f1ab"
+        };
+        
+        let app, auth, db;
+        let userId = null;
+        let isAuthReady = false;
+        
+        // --- ADMIN & PATH CONFIG ---
+        const DEMO_ADMIN_ID = 'admin-user-id'; // Replace with the actual ID you want to use for administration
+        const APP_ID = 'forgeui-app'; // Used for Firestore paths
+        
+        // Firestore path helpers
+        const getPrivateProjectPath = (uid) => `/artifacts/${APP_ID}/users/${uid}/forgeui_projects`;
+        const getAnalyticsDocRef = () => doc(db, `/artifacts/${APP_ID}/public/data/analytics`, 'usage_stats');
+
+
+        // --- DOM Elements ---
+        const htmlInputEl = document.getElementById('htmlInput');
+        const colorInputEl = document.getElementById('colorInput');
+        const generateBtnEl = document.getElementById('generateBtn');
+        const statusMessageEl = document.getElementById('statusMessage');
+        const resultSectionEl = document.getElementById('resultSection');
+        const downloadBtnEl = document.getElementById('downloadBtn');
+        const saveBtnEl = document.getElementById('saveBtn');
+        const htmlPreviewIframeEl = document.getElementById('htmlPreviewIframe');
+        const authStatusEl = document.getElementById('authStatus');
+
+        // --- State and Constants ---
+        const MODEL = 'gemini-2.5-flash-preview-09-2025';
+        const API_KEY = ""; 
+        const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${API_KEY}`;
+        const MAX_RETRIES = 3;
+        let finalCodeToDownload = ""; 
+        let currentProjectData = null; // Stores data of the currently generated project
+
+        // --- System Prompt ---
+        const systemPrompt = (colors) => `You are an expert CSS stylist and web developer assistant. The user has provided a block of raw, unstyled HTML and a list of desired colors: "${colors}". Your task is to generate high-quality, modern, and fully responsive CSS to style the provided HTML. The CSS MUST make use of the requested color palette. Apply appropriate styles for typography, layout (using flexbox or grid if needed), hover states, and spacing to make the output look polished and professional.
+
+        The final output MUST be a single, complete, runnable HTML body content, where the generated CSS is placed inside <style> tags at the top of the content. DO NOT include <html>, <head>, or <body> tags in your output; only generate the inner content for the final downloaded file.
+        
+        The output MUST be a single JSON object.
+
+        JSON Schema:
+        {
+          "final_html_content": "<style>/* Generated CSS */</style>\\n<!-- User's Styled HTML Content -->",
+          "generated_css": "/* The raw CSS generated */"
+        }`;
+        
+        // --- Utility Functions ---
+
+        function setUIState(isLoading = false, message = '') {
+            generateBtnEl.disabled = isLoading || !isAuthReady;
+            downloadBtnEl.disabled = isLoading || !finalCodeToDownload;
+            saveBtnEl.disabled = isLoading || !currentProjectData || !isAuthReady;
+            statusMessageEl.textContent = message;
+            generateBtnEl.textContent = isLoading ? 'Generating Styles...' : 'Generate & Preview Style';
+            
+            if (isLoading) {
+                statusMessageEl.className = 'text-sm text-center text-purple-400 font-medium h-4 mt-2';
+            } else {
+                 statusMessageEl.className = 'text-sm text-center text-red-400 font-medium h-4 mt-2';
+            }
+        }
+        
+        function downloadFile(content, filename, contentType) {
+            const blob = new Blob([content], { type: contentType });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            
+            statusMessageEl.textContent = 'File downloaded successfully!';
+            statusMessageEl.className = 'text-sm text-center text-green-400 font-medium h-4 mt-2';
+            setTimeout(() => {
+                statusMessageEl.textContent = '';
+                statusMessageEl.className = 'text-sm text-center text-red-400 font-medium h-4 mt-2';
+            }, 3000);
+        }
+
+        function createFullHtmlFile(bodyContent) {
+             return `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FORGEUI Generated Style</title>
+</head>
+<body>
+${bodyContent}
+</body>
+</html>`;
+        }
+        
+        // --- Firebase Core Functions ---
+
+        async function initFirebase() {
+            if (Object.keys(firebaseConfig).length === 0) {
+                console.error("Firebase config is missing. Cannot initialize services.");
+                authStatusEl.textContent = "Error: Config Missing";
+                setUIState(false, 'Firebase configuration missing.');
+                return;
+            }
+
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                // Sign in anonymously as a fallback if no token is available
+                await signInAnonymously(auth); 
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        isAuthReady = true;
+                        updateAuthStatusUI(user.uid);
+                        trackPageView(user.uid);
+                        setUIState(false, 'Ready to generate.');
+                    } else {
+                        // Handles the sign-out case
+                        userId = null;
+                        isAuthReady = true; 
+                        updateAuthStatusUI(null);
+                        setUIState(false, 'Signed out.');
+                    }
+                });
+            } catch (error) {
+                console.error("Firebase Initialization Error:", error);
+                statusMessageEl.textContent = "Firebase Init Failed";
+            }
+        }
+        
+        function updateAuthStatusUI(uid) {
+            const shortId = uid ? `...${uid.slice(-6)}` : 'Guest';
+            
+            let html = `<button id="logoutBtn" class="px-3 py-1 bg-purple-600 rounded-full hover:bg-purple-700 transition duration-150 text-sm font-semibold">
+                ${shortId} (Logout)
+            </button>`;
+
+            // Admin Dashboard Link (for demo purposes)
+            if (uid === DEMO_ADMIN_ID) {
+                html += `<button id="adminBtn" class="ml-3 px-3 py-1 bg-red-600 rounded-full hover:bg-red-700 transition duration-150 text-sm font-semibold">
+                    View Admin Dashboard
+                </button>`;
+            }
+
+            authStatusEl.innerHTML = html;
+
+            // Re-attach event listeners after innerHTML update
+            document.getElementById('logoutBtn')?.addEventListener('click', handleLogout);
+            document.getElementById('adminBtn')?.addEventListener('click', handleAdminView);
+        }
+        
+        async function handleLogout() {
+            try {
+                // Sign out and reload to force an anonymous re-authentication
+                await signOut(auth);
+                window.location.reload(); 
+            } catch(e) {
+                console.error("Logout Error", e);
+                setUIState(false, 'Error during logout.');
+            }
+        }
+        
+        async function trackPageView(uid) {
+            if (!db) return;
+            try {
+                // 1. Log Page View (simple counter)
+                const analyticsRef = getAnalyticsDocRef();
+                // We use getDoc to safely increment the views
+                const docSnap = await getDoc(analyticsRef);
+                const currentViews = docSnap.data()?.pageViews || 0;
+                
+                await setDoc(analyticsRef, {
+                    pageViews: currentViews + 1,
+                    lastVisit: serverTimestamp(),
+                }, { merge: true });
+
+                // 2. Track Unique User (Using month/year)
+                const dateKey = new Date().toISOString().slice(0, 7); // YYYY-MM
+                const userMonthDocRef = doc(db, `/artifacts/${APP_ID}/public/data/analytics/monthly_users/${dateKey}`);
+                
+                // Add the user ID to a map for this month
+                const userUpdate = {};
+                userUpdate[`users.${uid}`] = serverTimestamp(); 
+                
+                await setDoc(userMonthDocRef, userUpdate, { merge: true });
+                
+                console.log("Analytics tracked for:", dateKey);
+                
+            } catch(e) {
+                console.error("Analytics Tracking Error:", e);
+            }
+        }
+
+        function handleAdminView() {
+             if (!db) return;
+             
+             const monthlyUsersCollection = collection(db, `/artifacts/${APP_ID}/public/data/analytics/monthly_users`);
+             const statsRef = getAnalyticsDocRef();
+
+             // Real-time listener for Monthly Users & Views
+             onSnapshot(monthlyUsersCollection, (monthlySnapshot) => {
+                 let totalUniqueUsers = 0;
+                 
+                 monthlySnapshot.docs.forEach(doc => {
+                     const usersMap = doc.data().users || {};
+                     totalUniqueUsers += Object.keys(usersMap).length;
+                 });
+                 
+                 // Get total views from main stats document
+                 onSnapshot(statsRef, (docSnap) => {
+                     const totalViews = docSnap.data()?.pageViews || 0;
+                     
+                     const adminContent = `
+                         <h3 class="text-xl text-purple-400 font-bold mb-4">Live Usage Analysis</h3>
+                         <p class="mb-2">Total Page Views (All Time): <span class="font-bold text-lg">${totalViews}</span></p>
+                         <p class="mb-4">Total Unique Users (Cumulative): <span class="font-bold text-lg">${totalUniqueUsers}</span></p>
+                         <p class="text-sm text-gray-400">This dashboard updates in real-time as users visit the site.</p>
+                     `;
+                     
+                     // Display the data in the iframe for simplicity
+                     htmlPreviewIframeEl.srcdoc = `
+                         <style>
+                             body { background: #1f2937; color: #f3f4f6; padding: 20px; font-family: 'Inter', sans-serif; }
+                             h3 { color: #8b5cf6; }
+                             .font-bold { font-weight: 700; }
+                         </style>
+                         ${adminContent}
+                     `;
+                     resultSectionEl.classList.remove('hidden');
+                 }, console.error);
+
+             }, console.error);
+        }
+        
+        async function handleSaveProject() {
+            if (!currentProjectData || !userId || !db) {
+                setUIState(false, 'Cannot save: no project generated or user not logged in.');
+                return;
+            }
+            
+            const project = {
+                html: currentProjectData.html,
+                colors: currentProjectData.colors,
+                styled_content: currentProjectData.styledBodyContent,
+                raw_css: currentProjectData.generated_css,
+                timestamp: serverTimestamp(),
+                projectName: `Project ${new Date().toLocaleString()}` // Simple naming
+            };
+
+            try {
+                // Save to private path: /artifacts/{appId}/users/{userId}/forgeui_projects
+                const docRef = doc(collection(db, getPrivateProjectPath(userId)));
+                await setDoc(docRef, project);
+                setUIState(false, 'Project saved successfully!');
+                statusMessageEl.className = 'text-sm text-center text-green-400 font-medium h-4 mt-2';
+
+            } catch (error) {
+                console.error("Save Error:", error);
+                setUIState(false, `Error saving project: ${error.message}`);
+            }
+        }
+        
+        // --- API Logic ---
+        async function fetchWithExponentialBackoff(payload, retry = 0) {
+            const delay = Math.pow(2, retry) * 1000 + (Math.random() * 500);
+            
+            try {
+                const response = await fetch(API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (response.status === 429 && retry < MAX_RETRIES) {
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    return fetchWithExponentialBackoff(payload, retry + 1);
+                }
+
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+
+                return response.json();
+
+            } catch (error) {
+                if (retry < MAX_RETRIES) {
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    return fetchWithExponentialBackoff(payload, retry + 1);
+                }
+                throw new Error("Failed to connect to API after multiple retries.");
+            }
+        }
+
+        async function handleGenerate() {
+            const html = htmlInputEl.value.trim();
+            const colors = colorInputEl.value.trim();
+
+            if (!html || !colors) {
+                setUIState(false, 'Please provide both HTML and desired colors.');
+                return;
+            }
+
+            setUIState(true, 'Generating professional CSS...');
+            finalCodeToDownload = "";
+            currentProjectData = null;
+            
+            htmlPreviewIframeEl.srcdoc = `
+                <style>
+                    body { background: #1f2937; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+                    p { color: #9ca3af; font-family: sans-serif; font-style: italic; }
+                </style>
+                <p>Styles are being forged...</p>
+            `;
+
+            const userQuery = `Generate CSS for this HTML: ${html} using these colors: ${colors}`;
+            
+            const payload = {
+                contents: [{ parts: [{ text: userQuery }] }],
+                systemInstruction: { parts: [{ text: systemPrompt(colors) }] },
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: {
+                        type: "OBJECT",
+                        properties: {
+                            "final_html_content": { "type": "STRING", "description": "The complete, generated HTML body content including the <style> block." },
+                            "generated_css": { "type": "STRING", "description": "The raw CSS generated." }
+                        },
+                        "propertyOrdering": ["final_html_content", "generated_css"]
+                    }
+                }
+            };
+
+            try {
+                const result = await fetchWithExponentialBackoff(payload);
+                const jsonString = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+                
+                if (!jsonString) {
+                    throw new Error("API returned an invalid or empty JSON response.");
+                }
+
+                const parsedJson = JSON.parse(jsonString);
+                const styledBodyContent = parsedJson.final_html_content;
+                const generatedCss = parsedJson.generated_css;
+
+                if (!styledBodyContent || !generatedCss) {
+                    throw new Error("Generated JSON is missing content fields.");
+                }
+
+                // Prepare data for save and download
+                currentProjectData = { html, colors, styledBodyContent, generated_css: generatedCss };
+                finalCodeToDownload = createFullHtmlFile(styledBodyContent);
+                
+                // Update Iframe Preview
+                htmlPreviewIframeEl.srcdoc = finalCodeToDownload;
+                
+                resultSectionEl.classList.remove('hidden');
+                setUIState(false, 'Styling complete! Review the live preview and download/save the file.');
+
+            } catch (error) {
+                console.error("Generation Error:", error);
+                
+                htmlPreviewIframeEl.srcdoc = `
+                    <style>
+                        body { background: #fee2e2; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+                        p { color: #dc2626; font-family: sans-serif; font-style: italic; }
+                    </style>
+                    <p>ERROR: Could not generate CSS. Please try again.</p>
+                `;
+                finalCodeToDownload = "";
+                currentProjectData = null;
+                
+                resultSectionEl.classList.remove('hidden');
+                setUIState(false, `Error: ${error.message}`);
+            }
+        }
+        
+        // --- Event Listene
